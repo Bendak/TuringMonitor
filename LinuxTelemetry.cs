@@ -24,6 +24,7 @@ public class LinuxTelemetry : ITelemetry
     private string? _cpuTempPath;
     private string? _cpuPowerPath;
     private long _lastEnergyUj;
+    private long _maxEnergyRangeUj;
     private DateTime _lastEnergyTime;
 
     private string? _netInterface;
@@ -31,10 +32,9 @@ public class LinuxTelemetry : ITelemetry
     private DateTime _lastNetTime;
 
     private readonly HttpClient _http;
-    private WeatherStats? _lastWeather;
+    private volatile WeatherStats? _lastWeather;
     private DateTime _lastWeatherUpdate = DateTime.MinValue;
     private volatile bool _weatherFetching;
-    private int _weatherFetchAttempts;
     private DateTime _nextAllowedFetch = DateTime.MinValue;
 
     private string _weatherApi = "openmeteo";
@@ -107,14 +107,15 @@ public class LinuxTelemetry : ITelemetry
     {
         try {
             if (!File.Exists(WeatherCacheFile)) return;
-            var entry = JsonSerializer.Deserialize(WeatherCacheFile, WeatherJsonContext.Default.WeatherCacheEntry);
+            var json = File.ReadAllText(WeatherCacheFile);
+            var entry = JsonSerializer.Deserialize(json, WeatherJsonContext.Default.WeatherCacheEntry);
             if (entry == null) return;
 
-            var age = DateTime.Now - entry.UpdatedAt;
-            // Only reuse cache if it's less than 6h old (avoid showing very stale data forever)
+            var updatedAtUtc = entry.UpdatedAt.ToUniversalTime();
+            var age = DateTime.UtcNow - updatedAtUtc;
             if (age.TotalHours < 6) {
+                _lastWeatherUpdate = updatedAtUtc;
                 _lastWeather = new WeatherStats(entry.Temp, entry.IconId);
-                _lastWeatherUpdate = entry.UpdatedAt;
                 _logger.LogInformation("Restored persisted weather cache: {Temp}C {Icon} (age {Age:g})", entry.Temp, entry.IconId, age);
             }
         }
@@ -125,9 +126,10 @@ public class LinuxTelemetry : ITelemetry
 
     private void PersistWeather()
     {
-        if (_lastWeather == null) return;
+        var weather = _lastWeather;
+        if (weather == null) return;
         try {
-            var entry = new WeatherCacheEntry(_lastWeather.Temp, _lastWeather.IconId, _lastWeatherUpdate);
+            var entry = new WeatherCacheEntry(weather.Temp, weather.IconId, _lastWeatherUpdate);
             var dir = Path.GetDirectoryName(WeatherCacheFile);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
@@ -160,37 +162,19 @@ public class LinuxTelemetry : ITelemetry
 
     public Task<WeatherStats> GetWeatherAsync(double lat, double lon)
     {
-        var now = DateTime.Now;
+        var now = DateTime.UtcNow;
+        var cached = _lastWeather;
 
-        // While a fetch with retries is in flight, just return current cached value
         if (_weatherFetching)
-            return Task.FromResult(_lastWeather ?? new WeatherStats(0, "01d"));
+            return Task.FromResult(cached ?? new WeatherStats(0, "01d"));
 
-        // Decide when the next refresh should happen.
-        // If we have never successfully fetched, retry aggressively (every 5s the caller loop
-        // will land here, but we gate it via _nextAllowedFetch to honor the in-flight retry backoff).
-        if (_lastWeather == null) {
-            // No cached data yet: trigger fetch immediately if no retry backoff in effect
-            if (now >= _nextAllowedFetch) {
-                _weatherFetching = true;
-                bool useOpenWeather = ShouldUseOpenWeather();
-                _ = useOpenWeather
-                    ? FetchWithRetryAsync(lat, lon, FetchOpenWeatherAsync)
-                    : FetchWithRetryAsync(lat, lon, FetchOpenMeteoAsync);
-            }
-            return Task.FromResult(_lastWeather ?? new WeatherStats(0, "01d"));
-        }
-
-        // We have a cached value: refresh on the 30-minute interval (continuous from last successful fetch)
-        if (now - _lastWeatherUpdate >= TimeSpan.FromMinutes(WeatherCacheTtlMinutes)) {
+        bool needsFetch = cached == null || now - _lastWeatherUpdate >= TimeSpan.FromMinutes(WeatherCacheTtlMinutes);
+        if (needsFetch && now >= _nextAllowedFetch) {
             _weatherFetching = true;
-            bool useOpenWeather = ShouldUseOpenWeather();
-            _ = useOpenWeather
-                ? FetchWithRetryAsync(lat, lon, FetchOpenWeatherAsync)
-                : FetchWithRetryAsync(lat, lon, FetchOpenMeteoAsync);
+            _ = FetchWithRetryAsync(lat, lon);
         }
 
-        return Task.FromResult(_lastWeather);
+        return Task.FromResult(cached ?? new WeatherStats(0, "01d"));
     }
 
     private bool ShouldUseOpenWeather()
@@ -205,22 +189,15 @@ public class LinuxTelemetry : ITelemetry
         return true;
     }
 
-    // Fetch once with the configured retry + exponential backoff strategy.
-    // On the first success, caches the value and stops retrying.
-    // If all attempts fail, schedules the next allowed fetch using the last backoff delay
-    // so the outer loop does not spin tightly.
-    private async Task FetchWithRetryAsync(
-        double lat, double lon,
-        Func<double, double, Task<bool>> fetchOnce)
+    private async Task FetchWithRetryAsync(double lat, double lon)
     {
-        _weatherFetchAttempts = 0;
         try {
             for (int attempt = 0; attempt <= WeatherMaxRetries; attempt++) {
-                _weatherFetchAttempts = attempt;
                 try {
-                    bool ok = await fetchOnce(lat, lon);
+                    bool ok = ShouldUseOpenWeather()
+                        ? await FetchOpenWeatherAsync(lat, lon)
+                        : await FetchOpenMeteoAsync(lat, lon);
                     if (ok) {
-                        // Success: persist + reset backoff gating
                         PersistWeather();
                         _nextAllowedFetch = DateTime.MinValue;
                         return;
@@ -239,16 +216,14 @@ public class LinuxTelemetry : ITelemetry
                 }
             }
 
-            // All retries exhausted: schedule next allowed fetch after the largest backoff
-            // so the caller loop does not hammer the API every second.
-            _nextAllowedFetch = DateTime.Now + WeatherRetryBackoff[^1];
+            _nextAllowedFetch = DateTime.UtcNow + WeatherRetryBackoff[^1];
             _logger.LogWarning("Weather fetch failed after {Count} attempts; next attempt gated until {Until:g}",
-                WeatherMaxRetries + 1, _nextAllowedFetch);
+                WeatherMaxRetries + 1, _nextAllowedFetch.ToLocalTime());
         }
-        catch (OperationCanceledException) { /* shutting down */ }
+        catch (OperationCanceledException) { }
         catch (Exception ex) {
             _logger.LogError(ex, "Unexpected error in FetchWithRetryAsync");
-            _nextAllowedFetch = DateTime.Now + WeatherRetryBackoff[^1];
+            _nextAllowedFetch = DateTime.UtcNow + WeatherRetryBackoff[^1];
         }
         finally {
             _weatherFetching = false;
@@ -269,8 +244,8 @@ public class LinuxTelemetry : ITelemetry
 
                 string iconId = MapWmoToOwm(wmo, isDay == 1);
 
+                _lastWeatherUpdate = DateTime.UtcNow;
                 _lastWeather = new WeatherStats(temp, iconId);
-                _lastWeatherUpdate = DateTime.Now;
                 _logger.LogInformation("Open-Meteo weather fetched: {Temp}C {Icon}", temp, iconId);
                 return true;
             }
@@ -309,8 +284,8 @@ public class LinuxTelemetry : ITelemetry
                 float temp = response.GetProperty("main").GetProperty("temp").GetSingle();
                 string iconId = response.GetProperty("weather")[0].GetProperty("icon").GetString() ?? "01d";
 
+                _lastWeatherUpdate = DateTime.UtcNow;
                 _lastWeather = new WeatherStats(temp, iconId);
-                _lastWeatherUpdate = DateTime.Now;
                 _logger.LogInformation("OpenWeather weather fetched: {Temp}C {Icon}", temp, iconId);
                 return true;
             }
@@ -364,7 +339,7 @@ public class LinuxTelemetry : ITelemetry
             if (!long.TryParse(stats[0], out long currentIn) || !long.TryParse(stats[8], out long currentOut))
                 return (0, 0);
 
-            DateTime currentTime = DateTime.Now;
+            DateTime currentTime = DateTime.UtcNow;
             double diffSeconds = (currentTime - _lastNetTime).TotalSeconds;
             if (diffSeconds < 0.5) return (0, 0);
 
@@ -396,7 +371,7 @@ public class LinuxTelemetry : ITelemetry
                     _lastNetInBytes = rx; _lastNetOutBytes = tx;
                 }
             }
-            _lastNetTime = DateTime.Now;
+            _lastNetTime = DateTime.UtcNow;
             _logger.LogInformation("Network: tracking interface {Iface}", iface);
         }
     }
@@ -463,32 +438,50 @@ public class LinuxTelemetry : ITelemetry
 
     public (float Load, float Temp, float Power, float VramUsed, float VramTotal) GetGpuStats()
     {
-        try {
-            if (DateTime.Now - _lastGpuStatsTime < TimeSpan.FromSeconds(3) && _lastGpuStatsTime != DateTime.MinValue)
-                return _lastGpuStats;
+        if (DateTime.UtcNow - _lastGpuStatsTime < TimeSpan.FromSeconds(3) && _lastGpuStatsTime != DateTime.MinValue)
+            return _lastGpuStats;
 
+        try {
             var psi = new ProcessStartInfo("nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits") { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
             using var proc = Process.Start(psi);
             if (proc != null) {
                 if (!proc.WaitForExit(5000)) { try { proc.Kill(); } catch { } _logger.LogWarning("nvidia-smi (stats) timed out"); return (0, 0, 0, 0, 0); }
                 var output = proc.StandardOutput.ReadToEnd().Trim();
-                var parts = output.Split(',');
-                if (parts.Length >= 5) {
-                    _lastGpuStats = (float.Parse(parts[0], CultureInfo.InvariantCulture), float.Parse(parts[1], CultureInfo.InvariantCulture), float.Parse(parts[2], CultureInfo.InvariantCulture), float.Parse(parts[3], CultureInfo.InvariantCulture), float.Parse(parts[4], CultureInfo.InvariantCulture));
-                    _lastGpuStatsTime = DateTime.Now;
+                var firstLine = output.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                var parts = firstLine?.Split(',');
+                if (parts != null && parts.Length >= 5) {
+                    _lastGpuStats = (
+                        ParseFloatOrZero(parts[0]),
+                        ParseFloatOrZero(parts[1]),
+                        ParseFloatOrZero(parts[2]),
+                        ParseFloatOrZero(parts[3]),
+                        ParseFloatOrZero(parts[4])
+                    );
                     return _lastGpuStats;
                 }
             }
         }
         catch (Exception ex) { _logger.LogWarning(ex, "GetGpuStats failed"); }
-        return (0, 0, 0, 0, 0);
+        finally { _lastGpuStatsTime = DateTime.UtcNow; }
+        _lastGpuStats = (0, 0, 0, 0, 0);
+        return _lastGpuStats;
     }
+
+    private static float ParseFloatOrZero(string value) =>
+        float.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) ? parsed : 0f;
 
     private void FindCpuPowerPath()
     {
         try {
             var path = "/sys/class/powercap/intel-rapl:0/energy_uj";
-            if (File.Exists(path)) { _cpuPowerPath = path; _lastEnergyUj = long.Parse(File.ReadAllText(path)); _lastEnergyTime = DateTime.Now; }
+            if (File.Exists(path)) {
+                _cpuPowerPath = path;
+                _lastEnergyUj = long.Parse(File.ReadAllText(path));
+                _lastEnergyTime = DateTime.UtcNow;
+                var maxPath = "/sys/class/powercap/intel-rapl:0/max_energy_range_uj";
+                if (File.Exists(maxPath) && long.TryParse(File.ReadAllText(maxPath).Trim(), out long maxRange))
+                    _maxEnergyRangeUj = maxRange;
+            }
         }
         catch (Exception ex) { _logger.LogDebug(ex, "FindCpuPowerPath failed"); }
     }
@@ -498,8 +491,11 @@ public class LinuxTelemetry : ITelemetry
         try {
             if (_cpuPowerPath == null) return 0;
             long currentEnergy = long.Parse(File.ReadAllText(_cpuPowerPath));
-            DateTime currentTime = DateTime.Now;
-            double diffJoules = (currentEnergy - _lastEnergyUj) / 1_000_000.0;
+            DateTime currentTime = DateTime.UtcNow;
+            long deltaUj = currentEnergy - _lastEnergyUj;
+            if (deltaUj < 0)
+                deltaUj = _maxEnergyRangeUj > 0 ? deltaUj + _maxEnergyRangeUj : 0;
+            double diffJoules = deltaUj / 1_000_000.0;
             double diffSeconds = (currentTime - _lastEnergyTime).TotalSeconds;
             if (diffSeconds <= 0) return 0;
             float watts = (float)(diffJoules / diffSeconds);
@@ -581,15 +577,17 @@ public class LinuxTelemetry : ITelemetry
     {
         try {
             var lines = File.ReadAllLines("/proc/meminfo");
-            float total = 0, free = 0, buffers = 0, cached = 0;
+            float total = 0, available = -1, free = 0, buffers = 0, cached = 0;
             foreach (var line in lines) {
-                if (total != 0 && free != 0 && buffers != 0 && cached != 0) break;
+                if (total != 0 && available >= 0) break;
                 if (line.StartsWith("MemTotal:")) total = ParseKb(line);
+                else if (line.StartsWith("MemAvailable:")) available = ParseKb(line);
                 else if (line.StartsWith("MemFree:")) free = ParseKb(line);
                 else if (line.StartsWith("Buffers:")) buffers = ParseKb(line);
                 else if (line.StartsWith("Cached:")) cached = ParseKb(line);
             }
-            return ((total - (free + buffers + cached)) / 1024 / 1024, total / 1024 / 1024);
+            float used = available >= 0 ? total - available : total - (free + buffers + cached);
+            return (Math.Max(0, used) / 1024 / 1024, total / 1024 / 1024);
         }
         catch (Exception ex) { _logger.LogWarning(ex, "GetRamUsage failed"); return (0, 0); }
     }

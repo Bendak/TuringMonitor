@@ -88,6 +88,10 @@ fi
 echo "📝 Copying binary and assets..."
 sudo cp -r "$PUBLISH_DIR"/* "$INSTALL_DIR/"
 sudo cp appsettings.json "$INSTALL_DIR/"
+if [ -f "appsettings.local.json" ]; then
+    sudo cp appsettings.local.json "$INSTALL_DIR/"
+    sudo chmod 600 "$INSTALL_DIR/appsettings.local.json"
+fi
 sudo cp -r Assets "$INSTALL_DIR/"
 
 # Create systemd service

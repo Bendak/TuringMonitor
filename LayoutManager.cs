@@ -1,10 +1,11 @@
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
+using SixLabors.ImageSharp.Formats.Png;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
 using SixLabors.ImageSharp.Drawing.Processing;
 using SixLabors.ImageSharp.Drawing;
 using SixLabors.Fonts;
-using System.Buffers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
@@ -61,14 +62,22 @@ public class LayoutManager : ILayoutManager
 
     private readonly HttpClient _iconHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
     private const string OwmIconBaseUrl = "https://openweathermap.org/payload/api/media/file/";
+    private static readonly TimeSpan IconDownloadBackoff = TimeSpan.FromSeconds(60);
+    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    private static readonly DecoderOptions SafePngDecoderOptions = new() { SkipMetadata = true };
 
     private readonly object _themeLock = new();
+    private readonly object _iconDownloadLock = new();
+    private readonly HashSet<string> _iconsDownloading = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _iconRetryAfter = new(StringComparer.OrdinalIgnoreCase);
     private Image<Rgb24>? _backgroundImage;
     private FontFamily? _fontFamily;
     private DateTime _lastJsonWrite;
     private string? _lastLoggedIconsSource;
+    private volatile ThemeConfig? _theme;
+    private int _pendingRedraw;
 
-    public ThemeConfig? Theme { get; private set; }
+    public ThemeConfig? Theme => _theme;
 
     public LayoutManager(IDisplay lcd, ILogger<LayoutManager> logger, string themesRoot, string themeName = "Default")
     {
@@ -76,15 +85,20 @@ public class LayoutManager : ILayoutManager
         _logger = logger;
         _themesRoot = themesRoot;
         _themeName = themeName;
-        ReloadIfNeeded(force: true);
+        ReloadInternal(force: true, drawBackground: false);
     }
+
+    public bool ConsumePendingRedraw() => Interlocked.Exchange(ref _pendingRedraw, 0) == 1;
 
     private SixLabors.ImageSharp.Color ParseColorSafe(string? hex, SixLabors.ImageSharp.Color fallback)
     {
         if (string.IsNullOrEmpty(hex) || hex == "transparent") return SixLabors.ImageSharp.Color.Transparent;
         try { return SixLabors.ImageSharp.Color.ParseHex(hex.StartsWith("#") ? hex : "#" + hex); } catch { return fallback; }
     }
-    public bool ReloadIfNeeded(bool force = false)
+
+    public bool ReloadIfNeeded(bool force = false) => ReloadInternal(force, drawBackground: true);
+
+    private bool ReloadInternal(bool force, bool drawBackground)
     {
         ThemeConfig? newTheme = null;
         Image<Rgb24>? newBg = null;
@@ -116,7 +130,7 @@ public class LayoutManager : ILayoutManager
                 if (System.IO.File.Exists(newTheme.FontPath)) newFont = new FontCollection().Add(newTheme.FontPath);
                 var bgPath = System.IO.Path.Combine(_themePath, newTheme.Background);
                 if (System.IO.File.Exists(bgPath)) {
-                    newBg = Image.Load<Rgb24>(bgPath);
+                    newBg = Image.Load<Rgb24>(SafePngDecoderOptions, bgPath);
                     newBg.Mutate(x => x.Resize(480, 320));
                 }
                 shouldUpdate = true;
@@ -136,7 +150,7 @@ public class LayoutManager : ILayoutManager
             var oldBg = _backgroundImage;
             _backgroundImage = newBg;
             _fontFamily = newFont;
-            Theme = newTheme;
+            _theme = newTheme;
             if (oldBg != null) try { oldBg.Dispose(); } catch { }
         }
 
@@ -148,7 +162,11 @@ public class LayoutManager : ILayoutManager
             }
         }
 
-        DrawBackground();
+        if (drawBackground)
+        {
+            DrawBackground();
+            Interlocked.Exchange(ref _pendingRedraw, 1);
+        }
         return true;
     }
 
@@ -241,17 +259,7 @@ public class LayoutManager : ILayoutManager
                 return;
             }
 
-            try {
-                System.IO.Directory.CreateDirectory(_iconCachePath);
-                var bytes = _iconHttp.GetByteArrayAsync(OwmIconBaseUrl + $"{iconCode}.png").GetAwaiter().GetResult();
-                System.IO.File.WriteAllBytes(cachePath, bytes);
-                _logger.LogInformation("Weather icon downloaded to cache: {Path}", System.IO.Path.GetFullPath(cachePath));
-                DrawIconFile(ctx, cachePath, w, h);
-                return;
-            }
-            catch (Exception ex) {
-                _logger.LogWarning(ex, "Failed to download weather icon {Icon}; using fallback", iconCode);
-            }
+            QueueIconDownload(iconCode, cachePath);
 
             if (System.IO.File.Exists(localPath)) {
                 DrawIconFile(ctx, localPath, w, h);
@@ -269,17 +277,56 @@ public class LayoutManager : ILayoutManager
         }
     }
 
+    private void QueueIconDownload(string iconCode, string cachePath)
+    {
+        var now = DateTime.UtcNow;
+        lock (_iconDownloadLock)
+        {
+            if (_iconsDownloading.Contains(iconCode)) return;
+            if (_iconRetryAfter.TryGetValue(iconCode, out var retryAfter) && now < retryAfter) return;
+            _iconsDownloading.Add(iconCode);
+        }
+        _ = DownloadIconAsync(iconCode, cachePath);
+    }
+
+    private async Task DownloadIconAsync(string iconCode, string cachePath)
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(_iconCachePath);
+            var bytes = await _iconHttp.GetByteArrayAsync(OwmIconBaseUrl + $"{iconCode}.png");
+            if (bytes.Length < PngSignature.Length || !bytes.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
+                throw new InvalidDataException($"Downloaded icon '{iconCode}' is not a valid PNG");
+            var tmpPath = cachePath + ".tmp";
+            await System.IO.File.WriteAllBytesAsync(tmpPath, bytes);
+            System.IO.File.Move(tmpPath, cachePath, overwrite: true);
+            lock (_iconDownloadLock) _iconRetryAfter.Remove(iconCode);
+            _logger.LogInformation("Weather icon downloaded to cache: {Path}", System.IO.Path.GetFullPath(cachePath));
+            Interlocked.Exchange(ref _pendingRedraw, 1);
+        }
+        catch (Exception ex)
+        {
+            lock (_iconDownloadLock) _iconRetryAfter[iconCode] = DateTime.UtcNow + IconDownloadBackoff;
+            _logger.LogWarning(ex, "Failed to download weather icon {Icon}; using fallback", iconCode);
+        }
+        finally
+        {
+            lock (_iconDownloadLock) _iconsDownloading.Remove(iconCode);
+        }
+    }
+
     private static void DrawIconFile(IImageProcessingContext ctx, string path, int w, int h)
     {
-        using var icon = Image.Load<Rgba32>(path);
+        using var fs = System.IO.File.OpenRead(path);
+        using var icon = PngDecoder.Instance.Decode<Rgba32>(SafePngDecoderOptions, fs);
         icon.Mutate(x => x.Resize(w, h));
         ctx.DrawImage(icon, 1f);
     }
 
     private static void DrawPlaceholder(IImageProcessingContext ctx, int w, int h, string iconCode)
     {
-        int code = 0; int.TryParse(iconCode, out code);
-        var color = code <= 3 ? SixLabors.ImageSharp.Color.Yellow : SixLabors.ImageSharp.Color.DeepSkyBlue;
+        bool sunny = iconCode.StartsWith("01", StringComparison.Ordinal) || iconCode.StartsWith("02", StringComparison.Ordinal);
+        var color = sunny ? SixLabors.ImageSharp.Color.Yellow : SixLabors.ImageSharp.Color.DeepSkyBlue;
         ctx.Fill(color, new EllipsePolygon(w / 2f, h / 2f, Math.Min(w, h) / 2f - 2));
     }
 
@@ -323,27 +370,24 @@ public class LayoutManager : ILayoutManager
         }
     }
 
-    private byte[] ConvertToRgb565(Image<Rgb24> image)
+    private static byte[] ConvertToRgb565(Image<Rgb24> image)
     {
-        int size = image.Width * image.Height * 2;
-        byte[] data = ArrayPool<byte>.Shared.Rent(size);
-        try
+        var result = new byte[image.Width * image.Height * 2];
+        image.ProcessPixelRows(accessor =>
         {
             int idx = 0;
-            for (int y = 0; y < image.Height; y++) {
-                for (int x = 0; x < image.Width; x++) {
-                    var pixel = image[x, y];
+            for (int y = 0; y < accessor.Height; y++)
+            {
+                var row = accessor.GetRowSpan(y);
+                for (int x = 0; x < row.Length; x++)
+                {
+                    var pixel = row[x];
                     ushort rgb565 = (ushort)(((pixel.R & 0xF8) << 8) | ((pixel.G & 0xFC) << 3) | (pixel.B >> 3));
-                    data[idx++] = (byte)(rgb565 & 0xFF); data[idx++] = (byte)(rgb565 >> 8);
+                    result[idx++] = (byte)(rgb565 & 0xFF);
+                    result[idx++] = (byte)(rgb565 >> 8);
                 }
             }
-            var result = new byte[size];
-            Array.Copy(data, result, size);
-            return result;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(data);
-        }
+        });
+        return result;
     }
 }

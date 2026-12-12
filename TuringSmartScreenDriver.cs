@@ -6,6 +6,7 @@ namespace TuringMonitor;
 public class TuringSmartScreenDriver : IDisplay
 {
     private readonly ILogger<TuringSmartScreenDriver> _logger;
+    private readonly object _serialLock = new();
     private SerialPort? _serialPort;
     private string _portName;
     private const int BaudRate = 115200;
@@ -22,8 +23,15 @@ public class TuringSmartScreenDriver : IDisplay
 
     public event Action? Reconnected;
 
-    public string PortName => _portName;
-    public bool IsOpen => _serialPort?.IsOpen == true;
+    public string PortName
+    {
+        get { lock (_serialLock) return _portName; }
+    }
+
+    public bool IsOpen
+    {
+        get { lock (_serialLock) return _serialPort?.IsOpen == true; }
+    }
 
     public TuringSmartScreenDriver(ILogger<TuringSmartScreenDriver> logger, string? portName = null)
     {
@@ -47,6 +55,12 @@ public class TuringSmartScreenDriver : IDisplay
     }
 
     public void Open()
+    {
+        lock (_serialLock)
+            OpenLocked();
+    }
+
+    private void OpenLocked()
     {
         if (_serialPort?.IsOpen == true) return;
 
@@ -74,12 +88,21 @@ public class TuringSmartScreenDriver : IDisplay
 
     public void EnsureOpen()
     {
-        if (_serialPort?.IsOpen == true) return;
-        if (_initializing) return;
+        bool reconnected;
+        lock (_serialLock)
+            EnsureOpenLocked(out reconnected);
+        if (reconnected) Reconnected?.Invoke();
+    }
 
-        var now = DateTime.Now;
+    private bool EnsureOpenLocked(out bool reconnected)
+    {
+        reconnected = false;
+        if (_serialPort?.IsOpen == true) return true;
+        if (_initializing) return false;
+
+        var now = DateTime.UtcNow;
         if ((now - _lastReconnectAttempt).TotalSeconds < _reconnectIntervalSec)
-            return;
+            return false;
 
         _initializing = true;
         try
@@ -96,20 +119,28 @@ public class TuringSmartScreenDriver : IDisplay
                 _portName = detected;
             }
 
-            Open();
-            Reset();
-            SetOrientation(_orientation, _width, _height);
-            SetBrightness(_brightness);
-            Clear();
+            OpenLocked();
+            SendCommandLocked(101);
+            Thread.Sleep(500);
+            SendCommandLocked(102);
+            Thread.Sleep(500);
+            SetOrientationLocked(_orientation, _width, _height);
+            SetBrightnessLocked(_brightness);
 
-            _reconnectIntervalSec = 1;
-            _logger.LogInformation("Serial reconnected on {Port}", _portName);
-            Reconnected?.Invoke();
+            if (_serialPort?.IsOpen == true)
+            {
+                _reconnectIntervalSec = 1;
+                _logger.LogInformation("Serial reconnected on {Port}", _portName);
+                reconnected = true;
+                return true;
+            }
+            return false;
         }
         catch (Exception ex)
         {
             _reconnectIntervalSec = Math.Min(_reconnectIntervalSec * 2, MaxReconnectIntervalSec);
             _logger.LogWarning(ex, "Reconnect attempt failed on {Port}; next in {Sec}s", _portName, _reconnectIntervalSec);
+            return false;
         }
         finally
         {
@@ -117,16 +148,20 @@ public class TuringSmartScreenDriver : IDisplay
         }
     }
 
-    private bool EnsureOpenOrReturn()
-    {
-        if (_serialPort?.IsOpen == true) return true;
-        EnsureOpen();
-        return _serialPort?.IsOpen == true;
-    }
-
     private void SendCommand(byte cmd, int x = 0, int y = 0, int ex = 0, int ey = 0)
     {
-        if (!EnsureOpenOrReturn()) return;
+        bool reconnected;
+        lock (_serialLock)
+        {
+            if (!EnsureOpenLocked(out reconnected)) return;
+            SendCommandLocked(cmd, x, y, ex, ey);
+        }
+        if (reconnected) Reconnected?.Invoke();
+    }
+
+    private bool SendCommandLocked(byte cmd, int x = 0, int y = 0, int ex = 0, int ey = 0)
+    {
+        if (_serialPort?.IsOpen != true) return false;
 
         var buffer = new byte[6];
         buffer[0] = (byte)(x >> 2);
@@ -136,11 +171,16 @@ public class TuringSmartScreenDriver : IDisplay
         buffer[4] = (byte)(ey & 255);
         buffer[5] = cmd;
 
-        try { _serialPort!.Write(buffer, 0, buffer.Length); }
+        try
+        {
+            _serialPort.Write(buffer, 0, buffer.Length);
+            return true;
+        }
         catch (Exception wex)
         {
             _logger.LogWarning(wex, "SendCommand failed (cmd={Cmd}); will reconnect", cmd);
             MarkDisconnected();
+            return false;
         }
     }
 
@@ -149,30 +189,45 @@ public class TuringSmartScreenDriver : IDisplay
 
     public void DisplayBitmap(int x0, int y0, int x1, int y1, byte[] rgb565Data)
     {
-        if (!EnsureOpenOrReturn()) return;
-
-        SendCommand(197, x0, y0, x1, y1);
-
-        int chunkSize = 4096;
-        for (int i = 0; i < rgb565Data.Length; i += chunkSize)
+        bool reconnected;
+        lock (_serialLock)
         {
-            int length = Math.Min(chunkSize, rgb565Data.Length - i);
-            try { _serialPort!.Write(rgb565Data, i, length); }
-            catch (Exception ex)
+            if (!EnsureOpenLocked(out reconnected)) return;
+            if (!SendCommandLocked(197, x0, y0, x1, y1)) return;
+
+            int chunkSize = 4096;
+            for (int i = 0; i < rgb565Data.Length; i += chunkSize)
             {
-                _logger.LogWarning(ex, "DisplayBitmap write failed at offset {Offset}; will reconnect", i);
-                MarkDisconnected();
-                return;
+                int length = Math.Min(chunkSize, rgb565Data.Length - i);
+                try { _serialPort!.Write(rgb565Data, i, length); }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "DisplayBitmap write failed at offset {Offset}; will reconnect", i);
+                    MarkDisconnected();
+                    break;
+                }
             }
         }
+        if (reconnected) Reconnected?.Invoke();
     }
 
     public void SetOrientation(byte orientation, int width, int height)
     {
-        _orientation = orientation;
-        _width = width;
-        _height = height;
-        if (!EnsureOpenOrReturn()) return;
+        bool reconnected;
+        lock (_serialLock)
+        {
+            _orientation = orientation;
+            _width = width;
+            _height = height;
+            if (!EnsureOpenLocked(out reconnected)) return;
+            SetOrientationLocked(orientation, width, height);
+        }
+        if (reconnected) Reconnected?.Invoke();
+    }
+
+    private void SetOrientationLocked(byte orientation, int width, int height)
+    {
+        if (_serialPort?.IsOpen != true) return;
 
         var buffer = new byte[16];
         buffer[5] = 121;
@@ -181,7 +236,7 @@ public class TuringSmartScreenDriver : IDisplay
         buffer[8] = (byte)(width & 255);
         buffer[9] = (byte)(height >> 8);
         buffer[10] = (byte)(height & 255);
-        try { _serialPort!.Write(buffer, 0, buffer.Length); }
+        try { _serialPort.Write(buffer, 0, buffer.Length); }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "SetOrientation failed; will reconnect");
@@ -191,10 +246,21 @@ public class TuringSmartScreenDriver : IDisplay
 
     public void SetBrightness(int level)
     {
-        _brightness = level;
-        // Hardware PWM is inverted: level 100 (max) -> 0 raw, level 0 (off) -> 255 raw.
-        int levelAbsolute = 255 - (int)((level / 100.0) * 255);
-        SendCommand(110, levelAbsolute);
+        bool reconnected;
+        lock (_serialLock)
+        {
+            _brightness = Math.Clamp(level, 0, 100);
+            if (!EnsureOpenLocked(out reconnected)) return;
+            SetBrightnessLocked(_brightness);
+        }
+        if (reconnected) Reconnected?.Invoke();
+    }
+
+    private void SetBrightnessLocked(int level)
+    {
+        int clamped = Math.Clamp(level, 0, 100);
+        int levelAbsolute = 255 - (int)((clamped / 100.0) * 255);
+        SendCommandLocked(110, levelAbsolute);
     }
 
     private void MarkDisconnected()
@@ -205,8 +271,11 @@ public class TuringSmartScreenDriver : IDisplay
 
     public void Dispose()
     {
-        try { _serialPort?.Close(); _serialPort?.Dispose(); }
-        catch (Exception ex) { _logger.LogWarning(ex, "Error disposing serial port"); }
-        _serialPort = null;
+        lock (_serialLock)
+        {
+            try { _serialPort?.Close(); _serialPort?.Dispose(); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Error disposing serial port"); }
+            _serialPort = null;
+        }
     }
 }

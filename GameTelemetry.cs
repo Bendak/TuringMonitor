@@ -4,7 +4,7 @@ using Microsoft.Extensions.Logging;
 
 namespace TuringMonitor;
 
-public sealed class GameTelemetry : IDisposable
+public sealed class GameTelemetry
 {
     public sealed record GameStats(
         string Name,
@@ -16,6 +16,7 @@ public sealed class GameTelemetry : IDisposable
 
     private readonly ILogger _logger;
     private readonly string _logDir;
+    private readonly bool _customLogDir;
 
     private static readonly string[] HomeGameDirs = Directory.Exists("/home")
         ? Array.ConvertAll(Directory.GetDirectories("/home"), h => Path.Combine(h, ".local", "share", "TuringMonitor", "game"))
@@ -24,6 +25,7 @@ public sealed class GameTelemetry : IDisposable
     private IEnumerable<string> CandidateDirs()
     {
         yield return _logDir;
+        if (_customLogDir) yield break;
         foreach (var d in HomeGameDirs)
             yield return d;
     }
@@ -49,7 +51,8 @@ public sealed class GameTelemetry : IDisposable
     public GameTelemetry(ILogger logger, string? logDir = null)
     {
         _logger = logger;
-        _logDir = string.IsNullOrWhiteSpace(logDir) ? DefaultLogDir : logDir;
+        _customLogDir = !string.IsNullOrWhiteSpace(logDir);
+        _logDir = _customLogDir ? logDir! : DefaultLogDir;
     }
 
     public GameStats Get()
@@ -71,6 +74,7 @@ public sealed class GameTelemetry : IDisposable
                 if (!Directory.Exists(dir)) continue;
                 foreach (var path in Directory.EnumerateFiles(dir, "*.csv"))
                 {
+                    if (File.ResolveLinkTarget(path, returnFinalTarget: false) != null) continue;
                     var write = File.GetLastWriteTimeUtc(path);
                     if (write > newestWrite)
                     {
@@ -139,6 +143,7 @@ public sealed class GameTelemetry : IDisposable
         _frametimeMs = 0;
         _api = "-";
         _columnMap = Array.Empty<int>();
+        _lineBuf.Clear();
 
         var name = Path.GetFileNameWithoutExtension(file);
         for (int i = 0; i + 5 < name.Length; i++)
@@ -244,6 +249,8 @@ public sealed class GameTelemetry : IDisposable
         _fps = 0;
         _frametimeMs = 0;
         _api = "-";
+        _columnMap = Array.Empty<int>();
+        _lineBuf.Clear();
     }
 
     private string ResolveApiFromProc()
@@ -308,6 +315,4 @@ public sealed class GameTelemetry : IDisposable
         }
         return _api;
     }
-
-    public void Dispose() { }
 }

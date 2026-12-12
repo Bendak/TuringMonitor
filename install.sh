@@ -8,7 +8,6 @@ set -e
 APP_NAME="TuringMonitor"
 INSTALL_DIR="/usr/local/bin/$APP_NAME"
 CONFIG_DIR="/etc/$APP_NAME"
-ASSETS_DIR="/usr/local/share/$APP_NAME"
 SERVICE_FILE="/etc/systemd/system/turing-monitor.service"
 
 echo "🚀 Starting installation of $APP_NAME..."
@@ -36,7 +35,6 @@ echo "✅ Build successful."
 echo "📂 Creating installation directories..."
 sudo mkdir -p "$INSTALL_DIR"
 sudo mkdir -p "$CONFIG_DIR"
-sudo mkdir -p "$ASSETS_DIR"
 sudo mkdir -p /var/lib/turing-monitor
 sudo chmod 755 /var/lib/turing-monitor
 
@@ -78,24 +76,49 @@ if systemctl is-active --quiet turing-monitor.service; then
     sudo systemctl stop turing-monitor.service
 fi
 
+# Preserve runtime state/custom configs from previous installation
+TMP_BACKUP="$(mktemp -d)"
+trap 'sudo rm -rf "$TMP_BACKUP"' EXIT
+if [ -d "$INSTALL_DIR/Assets/Themes/Default/IconCache" ]; then
+    sudo cp -a "$INSTALL_DIR/Assets/Themes/Default/IconCache" "$TMP_BACKUP/IconCache"
+fi
+if [ ! -f "Assets/Themes/Default/theme.json" ] && [ -f "$INSTALL_DIR/Assets/Themes/Default/theme.json" ]; then
+    sudo cp -a "$INSTALL_DIR/Assets/Themes/Default/theme.json" "$TMP_BACKUP/theme.json"
+fi
+if [ ! -f "appsettings.local.json" ] && [ -f "$INSTALL_DIR/appsettings.local.json" ]; then
+    sudo cp -a "$INSTALL_DIR/appsettings.local.json" "$TMP_BACKUP/appsettings.local.json"
+fi
+
 # Clean install dir for idempotency (safe guard against empty/wrong dir)
 if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
     echo "🧹 Cleaning previous installation in $INSTALL_DIR..."
     sudo rm -rf "$INSTALL_DIR"/*
 fi
 
-# Copy binary and assets (copy entire publish output for robust native lib handling)
+# Copy binary and assets (publish output already includes Assets and appsettings.json)
 echo "📝 Copying binary and assets..."
 sudo cp -r "$PUBLISH_DIR"/* "$INSTALL_DIR/"
-sudo cp appsettings.json "$INSTALL_DIR/"
-sudo cp -r Assets "$INSTALL_DIR/"
+if [ -f "appsettings.local.json" ]; then
+    sudo cp appsettings.local.json "$INSTALL_DIR/"
+    sudo chmod 600 "$INSTALL_DIR/appsettings.local.json"
+elif [ -f "$TMP_BACKUP/appsettings.local.json" ]; then
+    sudo cp -a "$TMP_BACKUP/appsettings.local.json" "$INSTALL_DIR/appsettings.local.json"
+    sudo chmod 600 "$INSTALL_DIR/appsettings.local.json"
+fi
+if [ -f "$TMP_BACKUP/theme.json" ]; then
+    sudo cp -a "$TMP_BACKUP/theme.json" "$INSTALL_DIR/Assets/Themes/Default/theme.json"
+fi
+if [ -d "$TMP_BACKUP/IconCache" ]; then
+    sudo cp -a "$TMP_BACKUP/IconCache" "$INSTALL_DIR/Assets/Themes/Default/IconCache"
+fi
 
 # Create systemd service
 echo "⚙️ Creating systemd service..."
-sudo bash -c "cat > $SERVICE_FILE" <<EOF
+sudo tee "$SERVICE_FILE" > /dev/null <<EOF
 [Unit]
 Description=Turing Smart Screen Monitor Service
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -105,6 +128,9 @@ Restart=always
 RestartSec=5
 # Ensure the service can access the serial port
 Group=dialout
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=$INSTALL_DIR
 
 [Install]
 WantedBy=multi-user.target

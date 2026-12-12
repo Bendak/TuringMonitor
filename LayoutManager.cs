@@ -1,4 +1,6 @@
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
+using SixLabors.ImageSharp.Formats.Png;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
 using SixLabors.ImageSharp.Drawing.Processing;
@@ -61,6 +63,8 @@ public class LayoutManager : ILayoutManager
     private readonly HttpClient _iconHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
     private const string OwmIconBaseUrl = "https://openweathermap.org/payload/api/media/file/";
     private static readonly TimeSpan IconDownloadBackoff = TimeSpan.FromSeconds(60);
+    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    private static readonly DecoderOptions SafePngDecoderOptions = new() { SkipMetadata = true };
 
     private readonly object _themeLock = new();
     private readonly object _iconDownloadLock = new();
@@ -126,7 +130,7 @@ public class LayoutManager : ILayoutManager
                 if (System.IO.File.Exists(newTheme.FontPath)) newFont = new FontCollection().Add(newTheme.FontPath);
                 var bgPath = System.IO.Path.Combine(_themePath, newTheme.Background);
                 if (System.IO.File.Exists(bgPath)) {
-                    newBg = Image.Load<Rgb24>(bgPath);
+                    newBg = Image.Load<Rgb24>(SafePngDecoderOptions, bgPath);
                     newBg.Mutate(x => x.Resize(480, 320));
                 }
                 shouldUpdate = true;
@@ -291,6 +295,8 @@ public class LayoutManager : ILayoutManager
         {
             System.IO.Directory.CreateDirectory(_iconCachePath);
             var bytes = await _iconHttp.GetByteArrayAsync(OwmIconBaseUrl + $"{iconCode}.png");
+            if (bytes.Length < PngSignature.Length || !bytes.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
+                throw new InvalidDataException($"Downloaded icon '{iconCode}' is not a valid PNG");
             var tmpPath = cachePath + ".tmp";
             await System.IO.File.WriteAllBytesAsync(tmpPath, bytes);
             System.IO.File.Move(tmpPath, cachePath, overwrite: true);
@@ -311,7 +317,8 @@ public class LayoutManager : ILayoutManager
 
     private static void DrawIconFile(IImageProcessingContext ctx, string path, int w, int h)
     {
-        using var icon = Image.Load<Rgba32>(path);
+        using var fs = System.IO.File.OpenRead(path);
+        using var icon = PngDecoder.Instance.Decode<Rgba32>(SafePngDecoderOptions, fs);
         icon.Mutate(x => x.Resize(w, h));
         ctx.DrawImage(icon, 1f);
     }

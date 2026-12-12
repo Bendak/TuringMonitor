@@ -223,8 +223,7 @@ public class Worker : BackgroundService
                 foreach (var el in elements) {
                     object value = GetSourceValue(el.Source, snapshot) ?? el.Source;
 
-                    bool isDynamic = el.Source == "DateTime";
-                    bool hasChanged = theme.DebugMode || lastSnapshot == null || isDynamic || forceRedraw || HasChanged(el.Source, snapshot, lastSnapshot);
+                    bool hasChanged = theme.DebugMode || lastSnapshot == null || forceRedraw || HasChanged(el, snapshot, lastSnapshot);
 
                     var rect = new Rect(
                         Math.Clamp(el.X, 0, 479),
@@ -240,6 +239,7 @@ public class Worker : BackgroundService
                         foreach (var drawn in drawnRegions) {
                             if (rect.IntersectsWith(drawn)) {
                                 toDraw.Add((el, value));
+                                drawnRegions.Add(rect);
                                 break;
                             }
                         }
@@ -265,9 +265,10 @@ public class Worker : BackgroundService
         return $"{mbps * 1000000:F0} bps";
     }
 
-    private static bool HasChanged(string source, TelemetrySnapshot current, TelemetrySnapshot last)
+    private static bool HasChanged(ThemeElement el, TelemetrySnapshot current, TelemetrySnapshot last)
     {
-        return source switch {
+        return el.Source switch {
+            "DateTime" => DateTimeChanged(el, current.Timestamp, last.Timestamp),
             "CpuLoad" => Math.Abs(current.CpuLoad - last.CpuLoad) > 0.5f,
             "CpuTemp" => Math.Abs(current.CpuTemp - last.CpuTemp) > 1.0f,
             "CpuClock" => Math.Abs(current.CpuClock - last.CpuClock) > 50f,
@@ -290,8 +291,14 @@ public class Worker : BackgroundService
             "VramString" => current.VramString != last.VramString,
             "NetInString" => current.NetInString != last.NetInString,
             "NetOutString" => current.NetOutString != last.NetOutString,
-            _ => !Equals(GetSourceValue(source, current), GetSourceValue(source, last))
+            _ => !Equals(GetSourceValue(el.Source, current), GetSourceValue(el.Source, last))
         };
+    }
+
+    private static bool DateTimeChanged(ThemeElement el, DateTime current, DateTime last)
+    {
+        try { return string.Format(el.Format, current) != string.Format(el.Format, last); }
+        catch { return current != last; }
     }
 
     private static object? GetSourceValue(string source, TelemetrySnapshot snapshot)

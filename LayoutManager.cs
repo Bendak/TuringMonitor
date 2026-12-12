@@ -327,7 +327,8 @@ public class LayoutManager : ILayoutManager
     {
         bool sunny = iconCode.StartsWith("01", StringComparison.Ordinal) || iconCode.StartsWith("02", StringComparison.Ordinal);
         var color = sunny ? SixLabors.ImageSharp.Color.Yellow : SixLabors.ImageSharp.Color.DeepSkyBlue;
-        ctx.Fill(color, new EllipsePolygon(w / 2f, h / 2f, Math.Min(w, h) / 2f - 2));
+        float radius = Math.Max(1f, Math.Min(w, h) / 2f - 2f);
+        ctx.Fill(color, new EllipsePolygon(w / 2f, h / 2f, radius));
     }
 
     private void DrawProgressBar(IImageProcessingContext ctx, int w, int h, ThemeElement el, float percent, SixLabors.ImageSharp.Color activeColor, SixLabors.ImageSharp.Color offColor)
@@ -338,16 +339,19 @@ public class LayoutManager : ILayoutManager
         float reservedTextWidth = 0;
         Font? font = null;
         if (el.ShowPercentage && _fontFamily.HasValue) {
-            font = _fontFamily.Value.CreateFont(el.FontSize, FontStyle.Bold);
+            font = _fontFamily.Value.CreateFont(el.FontSize > 0 ? el.FontSize : 12, FontStyle.Bold);
             reservedTextWidth = TextMeasurer.MeasureSize("100%", new TextOptions(font)).Width + 5;
         }
         float barWidth = w - reservedTextWidth;
-        float blockWidth = barWidth / blocks;
-        float blockHeight = h - 6;
-        for (int i = 0; i < blocks; i++) {
-            var rect = new RectangleF(i * blockWidth + 1, (h - blockHeight) / 2, blockWidth - 2, blockHeight);
-            if (i < activeBlocks) ctx.Fill(activeColor, rect);
-            else if (offColor != SixLabors.ImageSharp.Color.Transparent) ctx.Fill(offColor, rect);
+        if (barWidth > 1f) {
+            float blockWidth = barWidth / blocks;
+            float blockHeight = Math.Max(1f, h - 6);
+            float drawWidth = Math.Max(1f, blockWidth - 2);
+            for (int i = 0; i < blocks; i++) {
+                var rect = new RectangleF(i * blockWidth + 1, (h - blockHeight) / 2, drawWidth, blockHeight);
+                if (i < activeBlocks) ctx.Fill(activeColor, rect);
+                else if (offColor != SixLabors.ImageSharp.Color.Transparent) ctx.Fill(offColor, rect);
+            }
         }
         if (el.ShowPercentage && font != null) {
             var text = $"{percent:0}%";
@@ -361,10 +365,14 @@ public class LayoutManager : ILayoutManager
         float p = Math.Clamp(percent / 100f, 0, 1);
         int blocks = el.Blocks > 0 ? el.Blocks : 10;
         int activeBlocks = (int)(blocks * p);
-        float centerX = w / 2f, centerY = h - 5f, radius = Math.Min(w / 2f, h) - 10f, thickness = 10f, startAngle = 180f, totalSweep = 180f, stepAngle = totalSweep / blocks;
+        float centerX = w / 2f, centerY = h - 5f, radius = Math.Min(w / 2f, h) - 10f;
+        if (radius <= 1f) return;
+        float thickness = 10f, startAngle = 180f, totalSweep = 180f, stepAngle = totalSweep / blocks;
+        float gap = stepAngle > 4f ? 2f : 0f;
+        float sweep = Math.Max(1f, stepAngle - (gap * 2f));
         for (int i = 0; i < blocks; i++) {
             float angle = startAngle + (i * stepAngle);
-            var section = new ArcLineSegment(new PointF(centerX, centerY), new SizeF(radius, radius), 0, angle + 2, stepAngle - 4);
+            var section = new ArcLineSegment(new PointF(centerX, centerY), new SizeF(radius, radius), 0, angle + gap, sweep);
             var color = i < activeBlocks ? activeColor : offColor;
             if (color != SixLabors.ImageSharp.Color.Transparent) ctx.Draw(color, thickness, new SixLabors.ImageSharp.Drawing.Path(section));
         }
